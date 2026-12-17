@@ -15,6 +15,7 @@ const { stampPdf, findHeader, detectKind, stampJob, prewarm: prewarmPdfWorker } 
 const { brandCss, brandHeader, signboardCss, signboardHeader } = require('./brand');
 const { settingsEditorHtml } = require('./settings-html');
 const { kindFromUrl, DOC_RE, installDocumentInterceptor } = require('./doc-intercept');
+const { clearAllWebCaches, clearAllWebCachesWithTimeout } = require('./cache-flush');
 const { createDocumentPdfStamper } = require('./doc-stamp-window');
 const os = require('os');
 // Bulletproof startup marker: written synchronously on 'ready' to every candidate folder
@@ -29,6 +30,12 @@ app.on('ready', () => {
     }
 });
 const PDF_HOOK_SRC = require('./pdf-hook');
+
+// v2.5.8: only one copy of the app may run. A leftover background copy (kept alive by a hidden
+// print window) used to share the same profile with a newly opened copy. A second launch now
+// just brings the running copy's window to the front and exits.
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) app.quit();
 
 // Network & Anti-Bot Cloaking
 app.commandLine.appendSwitch('disable-quic');
@@ -230,6 +237,11 @@ function createWindow(targetUrl = 'https://shop.tekmetric.com/') {
     attachNavControls(win);
     try { instrumentPdfWindow(win, 'main', null); } catch (e) { pdfLog('instrument main failed: ' + e.message); }
     win.on('closed', () => { shopWindows.delete(win); if (!shopWindowOpen()) closeSparePdfWin(); });
+    // v2.5.8: pop-ups opened from the shop (e.g. an RO in a new window) count as shop windows too
+    win.webContents.on('did-create-window', (childWindow) => {
+        shopWindows.add(childWindow);
+        childWindow.on('closed', () => { shopWindows.delete(childWindow); if (!shopWindowOpen()) closeSparePdfWin(); });
+    });
 
     win.webContents.on('did-finish-load', () => {
         win.webContents.insertCSS(globalCSS).catch(() => {});
@@ -1553,6 +1565,8 @@ function setupMenu() {
             { label: 'Back', accelerator: 'Alt+Left', registerAccelerator: false, click: () => { const w = BrowserWindow.getFocusedWindow(); if (isAlive(w)) navGo(w.webContents, 'back'); } },
             { label: 'Forward', accelerator: 'Alt+Right', registerAccelerator: false, click: () => { const w = BrowserWindow.getFocusedWindow(); if (isAlive(w)) navGo(w.webContents, 'forward'); } },
             { role: 'reload' },
+            // v2.5.8: flush cached web files + service worker (login kept) and reload the shop page
+            { label: 'Clear Cache & Reload', click: () => { clearCacheAndReload().catch(e => pdfLog('Clear Cache & Reload failed: ' + (e && e.message))); } },
             { type: 'separator' },
             { label: 'Zoom In', accelerator: 'CmdOrCtrl+=', click: () => {
                 const win = getMainWin();
@@ -1866,7 +1880,58 @@ ipcMain.on('modify-pdf-blob-silent', async (event, arrayData, shopData, copies) 
 
 app.on('will-quit', () => purgeTempFiles());
 
-app.whenReady().then(() => {
+// v2.5.8: when the last shop window closes, close any hidden windows (spare print window, hidden
+// print jobs, dialogs) so the process cannot stay running in the background with no window.
+// Hidden windows are left alone while any shop window is still open.
+function closeHiddenWindowsIfNoShopWindow() {
+    if (shopWindowOpen()) return;
+    // A visible non-shop window (e.g. About) still in use keeps the app running
+    if (BrowserWindow.getAllWindows().some(w => isAlive(w) && w.isVisible())) return;
+    closeSparePdfWin();
+    for (const w of BrowserWindow.getAllWindows()) {
+        try { if (isAlive(w) && !w.isVisible()) w.destroy(); } catch (e) {}
+    }
+    if (process.platform !== 'darwin') app.quit();
+}
+app.on('browser-window-created', (e, w) => {
+    w.on('closed', () => setImmediate(closeHiddenWindowsIfNoShopWindow));
+});
+
+app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit();
+});
+
+function shopSessions() {
+    return [session.fromPartition('persist:tekmetric_session'), session.defaultSession];
+}
+
+// v2.5.8: View > Clear Cache & Reload
+async function clearCacheAndReload() {
+    const ok = await clearAllWebCaches(shopSessions(), pdfLog);
+    pdfLog('Clear Cache & Reload: cache + service worker cleared ok=' + ok);
+    const shop = Array.from(shopWindows).filter(isAlive);
+    const focused = BrowserWindow.getFocusedWindow();
+    const targets = (focused && shop.includes(focused)) ? [focused] : shop;
+    for (const w of targets) {
+        try { w.webContents.reloadIgnoringCache(); } catch (e) { pdfLog('reload failed: ' + (e && e.message)); }
+    }
+}
+
+function focusExistingShopWindow() {
+    let w = Array.from(shopWindows).filter(isAlive).find(x => x.isVisible()) || Array.from(shopWindows).filter(isAlive)[0];
+    if (!w) {
+        try { pdfLog('second launch: no shop window open, opening one'); createWindow(); } catch (e) {}
+        return;
+    }
+    try {
+        if (w.isMinimized()) w.restore();
+        if (!w.isVisible()) w.show();
+        w.focus();
+    } catch (e) {}
+}
+
+app.whenReady().then(async () => {
+    if (!gotSingleInstanceLock) return; // second copy: quitting
     // Inject Chrome standard User-Agent globally to spoof security
     app.userAgentFallback = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
     
@@ -1897,9 +1962,22 @@ app.whenReady().then(() => {
         const wmP = path.join(__dirname, fs.existsSync(path.join(__dirname, 'logo-watermark.png')) ? 'logo-watermark.png' : 'logo.png');
         prewarmPdfWorker({ logoPath: path.join(__dirname, 'logo.png'), watermarkPath: wmP });
     } catch (e) {}
+    // v2.5.8: drop cached web files and the service worker before the shop loads, so a new
+    // Tekmetric web build is never blocked by stale cached files. Login data is not touched.
+    const cacheOk = await clearAllWebCachesWithTimeout(shopSessions(), pdfLog, 5000);
+    pdfLog('startup cache flush (cache + service worker, login kept) ok=' + cacheOk);
     createWindow();
     setupMenu();
     setTimeout(() => refreshPrinterMenu().catch(() => {}), 2500); // fill the Printer menu without slowing startup
     refillSparePdfWin(4000); // idle hidden window for the print pop-up
     if (canAutoUpdate()) autoUpdater.checkForUpdates().catch(() => {});
 });
+
+if (gotSingleInstanceLock) {
+    app.on('second-instance', () => {
+        pdfLog('second launch detected; focusing the running window');
+        if (app.isReady()) focusExistingShopWindow();
+        else app.whenReady().then(focusExistingShopWindow);
+    });
+}
+
